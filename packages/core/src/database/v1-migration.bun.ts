@@ -97,7 +97,8 @@ type Options = {
   readonly nextDatabasePath?: string
 }
 
-type MigrationState = { readonly phase: "sessions"; readonly cursor?: string } | { readonly phase: "completed" }
+type CompletedState = { readonly phase: "completed"; readonly watermark?: string; readonly createdAfter?: number }
+type MigrationState = { readonly phase: "sessions"; readonly cursor?: string } | CompletedState
 
 type RuntimeState =
   | { readonly status: "idle" }
@@ -504,7 +505,8 @@ export function status(): Effect.Effect<Status, never, Database.Service> {
     const state = yield* readState(db)
     if (runtimeState.status === "running") return runtimeState
     if (runtimeState.status === "error") return runtimeState
-    if (state?.phase === "completed") return { status: "completed" as const }
+    if (state?.phase === "completed" && !(yield* hasPendingLegacySessions(db, state)))
+      return { status: "completed" as const }
     return { status: "required" as const }
   })
 }
@@ -546,8 +548,12 @@ export function run(
       const db = (yield* Database.Service).db
       const global = yield* Global.Service
       const state = yield* readState(db)
-      if (state?.phase === "completed") return { status: "completed" as const }
       if (!(yield* hasLegacySessions(db))) return { status: "completed" as const }
+      const catchUp = state?.phase === "completed" ? state : undefined
+      if (catchUp && !(yield* hasPendingLegacySessions(db, catchUp))) {
+        if (catchUp.createdAfter !== undefined) yield* completeMigration(db, catchUp.watermark, catchUp.createdAfter)
+        return { status: "completed" as const }
+      }
       const now = Date.now()
       yield* db.run(sql`
           INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, time_active, sandboxes)
@@ -573,19 +579,23 @@ export function run(
             }),
           )
           .pipe(Effect.orDie)
-      const sourceTotal = yield* countNextSessions(nextPath(options, global.data))
-      const legacyTotal = (yield* db.get<{ value: number }>(sql`SELECT COUNT(*) AS value FROM session`))?.value ?? 0
-      const cursor = state?.phase === "sessions" ? state.cursor : undefined
+      const sourceTotal = catchUp ? 0 : yield* countNextSessions(nextPath(options, global.data))
+      const eligible = legacySessionFilter(undefined, catchUp?.createdAfter)
+      const legacyTotal =
+        (yield* db.get<{ value: number }>(sql`SELECT COUNT(*) AS value FROM session WHERE ${eligible}`))?.value ?? 0
+      const cursor = state?.phase === "sessions" ? state.cursor : state?.watermark
       const migrated =
         cursor !== undefined
-          ? ((yield* db.get<{ value: number }>(sql`SELECT COUNT(*) AS value FROM session WHERE id >= ${cursor}`))
-              ?.value ?? 0)
+          ? ((yield* db.get<{ value: number }>(
+              sql`SELECT COUNT(*) AS value FROM session WHERE id >= ${cursor} AND ${eligible}`,
+            ))?.value ?? 0)
           : 0
       const denominator = sourceTotal + legacyTotal
       updateProgress({ label: "Migrating sessions", numerator: migrated, denominator })
-      yield* importNextDatabase(db, nextPath(options, global.data), (completed) => {
-        updateProgress({ label: "Migrating sessions", numerator: migrated + completed, denominator })
-      })
+      if (!catchUp)
+        yield* importNextDatabase(db, nextPath(options, global.data), (completed) => {
+          updateProgress({ label: "Migrating sessions", numerator: migrated + completed, denominator })
+        })
       updateProgress({ label: "Migrating sessions", numerator: migrated + sourceTotal, denominator })
       const projects = new Map(
         (yield* db.all<{ id: string; worktree: string }>(sql`SELECT id, worktree FROM project`)).map((project) => [
@@ -597,7 +607,7 @@ export function run(
       let lookupTimedOut = false
       while (true) {
         const state = yield* readState(db)
-        const cursorValue = state?.phase === "sessions" ? state.cursor : undefined
+        const cursorValue = state?.phase === "sessions" ? state.cursor : state?.watermark
         const nextID = yield* db.get<{
           id: string
           project_id: string
@@ -610,7 +620,7 @@ export function run(
           SELECT id, project_id, workspace_id, directory, path, time_updated,
             EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = session.id) AS imported
           FROM session
-          ${cursorValue === undefined ? sql`` : sql`WHERE id < ${cursorValue}`}
+          WHERE ${legacySessionFilter(cursorValue, catchUp?.createdAfter)}
           ORDER BY id DESC LIMIT 1
         `)
         if (!nextID) break
@@ -636,17 +646,26 @@ export function run(
           directories.set(directory, Option.getOrUndefined(resolved))
         }
         const owner = unowned ? directories.get(directory) : undefined
-        yield* db
+        // Keep a catch-up checkpoint completed so a restart preserves its boundary and skips next-database import.
+        const nextState: MigrationState = catchUp
+          ? { ...catchUp, watermark: nextID.id }
+          : { phase: "sessions", cursor: nextID.id }
+        const importedHere = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
               yield* tx
                 .insert(KVTable)
-                .values({ key: MIGRATION_STATE_KEY, value: { phase: "sessions", cursor: nextID.id } })
+                .values({ key: MIGRATION_STATE_KEY, value: nextState })
                 .onConflictDoUpdate({
                   target: KVTable.key,
-                  set: { value: { phase: "sessions", cursor: nextID.id }, time_updated: Date.now() },
+                  set: { value: nextState, time_updated: Date.now() },
                 })
                 .run()
+              if (
+                catchUp &&
+                (nextID.imported || (yield* tx.get(sql`SELECT 1 FROM session_v2 WHERE id = ${nextID.id}`)))
+              )
+                return false
               if (projectID !== nextID.project_id)
                 yield* Effect.logWarning("Reassigned V1 session with missing project", {
                   sessionID: nextID.id,
@@ -729,10 +748,12 @@ export function run(
                   set: { seq: transformed.watermark, owner_id: null },
                 })
                 .run()
+              return true
             }),
           )
           .pipe(Effect.orDie)
-        if (owner && !projects.has(owner.project.id)) projects.set(owner.project.id, owner.project.canonical)
+        if (importedHere && owner && !projects.has(owner.project.id))
+          projects.set(owner.project.id, owner.project.canonical)
         if (runtimeState.status === "running")
           runtimeState = {
             status: "running",
@@ -744,20 +765,8 @@ export function run(
           }
         yield* Effect.yieldNow
       }
-      yield* db
-        .transaction((tx) =>
-          Effect.gen(function* () {
-            yield* tx
-              .insert(KVTable)
-              .values({ key: MIGRATION_STATE_KEY, value: { phase: "completed" } })
-              .onConflictDoUpdate({
-                target: KVTable.key,
-                set: { value: { phase: "completed" }, time_updated: Date.now() },
-              })
-              .run()
-          }),
-        )
-        .pipe(Effect.orDie)
+      const last = yield* readState(db)
+      yield* completeMigration(db, last?.phase === "sessions" ? last.cursor : last?.watermark, catchUp?.createdAfter)
       return { status: "completed" as const }
     }).pipe(Effect.orDie),
   )
@@ -1208,19 +1217,28 @@ function serializeRecent(
 
 function readState(db: Database.Interface["db"]): Effect.Effect<MigrationState | undefined> {
   return db
-    .select({ value: KVTable.value })
+    .select({ value: KVTable.value, timeUpdated: KVTable.time_updated })
     .from(KVTable)
     .where(eq(KVTable.key, MIGRATION_STATE_KEY))
     .get()
     .pipe(
-      Effect.map((row) => parseState(row?.value)),
+      Effect.map((row) => (row ? parseState(row.value, row.timeUpdated) : undefined)),
       Effect.orDie,
     )
 }
 
-function parseState(input: unknown): MigrationState | undefined {
+function parseState(input: unknown, timeUpdated: number): MigrationState | undefined {
   if (!input || typeof input !== "object" || !("phase" in input)) return
-  if (input.phase === "completed") return { phase: "completed" }
+  if (input.phase === "completed") {
+    const watermark = "watermark" in input && typeof input.watermark === "string" ? input.watermark : undefined
+    const createdAfter =
+      "createdAfter" in input && typeof input.createdAfter === "number"
+        ? input.createdAfter
+        : watermark === undefined && timeUpdated > 0
+          ? timeUpdated
+          : undefined
+    return { phase: "completed", watermark, createdAfter }
+  }
   if (input.phase !== "sessions") return
   if (!("cursor" in input) || input.cursor === undefined) return { phase: "sessions" }
   if (typeof input.cursor === "string") return { phase: "sessions", cursor: input.cursor }
@@ -1232,3 +1250,41 @@ function hasLegacySessions(db: Database.Interface["db"]) {
     Effect.orDie,
   )
 }
+
+// V1 IDs descend with time. A legacy marker without an ID still records when its import completed.
+function legacySessionFilter(cursor: string | undefined, createdAfter: number | undefined) {
+  return sql`${cursor === undefined ? sql`1` : sql`id < ${cursor}`}
+    AND ${createdAfter === undefined ? sql`1` : sql`time_created > ${createdAfter}`}`
+}
+
+function hasPendingLegacySessions(db: Database.Interface["db"], state: CompletedState) {
+  if (state.watermark === undefined && state.createdAfter === undefined) return Effect.succeed(false)
+  return db
+    .get(sql`SELECT 1 FROM session WHERE ${legacySessionFilter(state.watermark, state.createdAfter)} LIMIT 1`)
+    .pipe(Effect.map(Boolean), Effect.orDie)
+}
+
+const completeMigration = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  cursor: string | undefined,
+  createdAfter: number | undefined,
+) {
+  // An older missing V2 row may have been deleted. Advance past those IDs without copying them.
+  const previous =
+    createdAfter === undefined
+      ? undefined
+      : yield* db
+          .get<{
+            id: string
+          }>(sql`SELECT id FROM session WHERE time_created <= ${createdAfter} ORDER BY id ASC LIMIT 1`)
+          .pipe(Effect.orDie)
+  const watermark = previous && (cursor === undefined || previous.id < cursor) ? previous.id : cursor
+  if (createdAfter !== undefined && watermark === undefined) return
+  const value: CompletedState = { phase: "completed", watermark }
+  yield* db
+    .insert(KVTable)
+    .values({ key: MIGRATION_STATE_KEY, value })
+    .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: Date.now() } })
+    .run()
+    .pipe(Effect.orDie)
+})

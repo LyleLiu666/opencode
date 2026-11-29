@@ -913,6 +913,73 @@ describe("V1Migration database workflow", () => {
     )
   })
 
+  test.each(["legacy", "interrupted", "watermarked"] as const)(
+    "catches up V1 sessions from the %s completion checkpoint",
+    async (kind) => {
+      await database(
+        Effect.gen(function* () {
+          const { db } = yield* Database.Service
+          yield* db.run(sql`
+            INSERT INTO project (id, worktree, time_created, time_updated, sandboxes)
+            VALUES ('global', '/tmp/test', 1, 2, '[]')
+          `)
+          yield* db.run(sql`
+            INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES
+              ('ses_z_edited', 'global', 'edited', '/tmp/test', 'Original', '1', 1, 2),
+              ('ses_y_removed', 'global', 'removed', '/tmp/test', 'Removed', '1', 1, 2)
+          `)
+          yield* V1Migration.run()
+          yield* db.run(sql`UPDATE session_v2 SET title = 'Edited in V2' WHERE id = 'ses_z_edited'`)
+          yield* db.run(sql`DELETE FROM session_v2 WHERE id = 'ses_y_removed'`)
+          if (kind !== "watermarked") {
+            const state =
+              kind === "legacy"
+                ? '{"phase":"completed"}'
+                : '{"phase":"completed","watermark":"ses_m","createdAfter":20}'
+            yield* db.run(sql`
+              UPDATE kv SET value = ${state}, time_updated = ${kind === "legacy" ? 20 : 35}
+              WHERE key = 'migration.v1-v2'
+            `)
+            // Its ID sorts below the later rows, but its creation time is ambiguous.
+            yield* db.run(sql`
+              INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+              VALUES ('ses_a_boundary', 'global', 'boundary', '/tmp/test', 'At completion', '1', 20, 21)
+            `)
+          }
+          yield* db.run(sql`
+            INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES
+              ('ses_c_existing', 'global', 'existing', '/tmp/test', 'Legacy', '1', 21, 22),
+              ('ses_b_late', 'global', 'late', '/tmp/test', 'Late', '1', 22, 23)
+          `)
+          yield* db.run(sql`
+            INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+            VALUES ('ses_c_existing', 'global', 'existing', '/tmp/test', 'Already saved in V2', '2', 21, 24)
+          `)
+          yield* db.run(sql`
+            INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+            VALUES ('msg_v2', 'ses_c_existing', 'user', 0, 22, 24, '{"text":"V2 only","time":{"created":22}}')
+          `)
+
+          expect(yield* V1Migration.status()).toEqual({ status: "required" })
+          const sessions = [
+            { id: "ses_b_late", title: "Late" },
+            { id: "ses_c_existing", title: "Already saved in V2" },
+            { id: "ses_z_edited", title: "Edited in V2" },
+          ]
+          for (const _ of [0, 1]) {
+            expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+            expect(yield* V1Migration.status()).toEqual({ status: "completed" })
+            expect(yield* db.all(sql`SELECT id, title FROM session_v2 ORDER BY id`)).toEqual(sessions)
+            expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([{ id: "msg_v2" }])
+          }
+          yield* db.run(sql`DELETE FROM session_v2 WHERE id = 'ses_b_late'`)
+          yield* V1Migration.run()
+          expect(yield* db.all(sql`SELECT id, title FROM session_v2 ORDER BY id`)).toEqual(sessions.slice(1))
+        }),
+      )
+    },
+  )
+
   test("yields while clearing stale events in batches", async () => {
     await database(
       Effect.gen(function* () {
@@ -1188,7 +1255,7 @@ describe("V1Migration database workflow", () => {
           directory: directory === "." ? path.parse(global.data).root.replaceAll("\\", "/") : directory,
         })
         expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({
-          value: '{"phase":"completed"}',
+          value: '{"phase":"completed","watermark":"ses_orphan"}',
         })
       }),
     )
@@ -1328,7 +1395,7 @@ describe("V1Migration database workflow", () => {
           time_compacting: 3,
         })
         expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({
-          value: '{"phase":"completed"}',
+          value: '{"phase":"completed","watermark":"ses_test"}',
         })
       }),
     )
